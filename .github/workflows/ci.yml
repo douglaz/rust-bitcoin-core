@@ -85,7 +85,7 @@ jobs:
             experimental-features = nix-command flakes
       
       - name: Run security audit
-        run: nix develop -c cargo audit
+        run: nix run nixpkgs#cargo-audit -- audit
 
   # Test on Linux only for now
   test:
