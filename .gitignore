@@ -30,6 +30,8 @@ Thumbs.db
 *.backup
 
 # Test artifacts
+# Database that a unit test creates. Windows cannot check out this name.
+:memory:/
 *.profraw
 *.profdata
 

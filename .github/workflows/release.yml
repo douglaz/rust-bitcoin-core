@@ -215,7 +215,7 @@ jobs:
           fi
           # If this fails halfway, it leaves an incomplete draft to delete by hand.
           gh release create "$VERSION" dist/* --draft --target "$COMMIT" --title "Release $VERSION" --generate-notes --prerelease="$PRERELEASE"
-          echo "The draft is ready. Review it and publish it by hand."
+          echo "The draft is ready. When this whole run has passed, review it and publish it by hand."
 
   docker-release:
     name: Build and Push Docker Image
