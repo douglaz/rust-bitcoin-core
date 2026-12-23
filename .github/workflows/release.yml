@@ -85,7 +85,7 @@ jobs:
             archive: bitcoin-node-linux-arm64.tar.gz
           
           # macOS x64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: bitcoin-node
             archive: bitcoin-node-macos-x64.tar.gz
