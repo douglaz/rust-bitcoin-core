@@ -7,8 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g., v1.0.0-rc1)'
+        description: 'Release version (e.g., v1.0.0-rc1). An existing tag is released as it is.'
         required: true
+  # Test run: builds everything and publishes nothing.
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'Dockerfile'
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,48 +21,54 @@ env:
 permissions:
   contents: read
 
-# Two runs for one tag must not upload at the same time.
+# Two runs for one tag must not publish at the same time.
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
-  create-release:
-    name: Create Release
+  prepare:
+    name: Check Version
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       version: ${{ steps.get_version.outputs.version }}
+      commit: ${{ steps.get_version.outputs.commit }}
+      tagged: ${{ steps.get_version.outputs.tagged }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      
-      - name: Get version
+      - name: Get version and commit
         id: get_version
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        shell: bash
         run: |
-          VERSION="${INPUT_VERSION:-$GITHUB_REF_NAME}"
-          VERSION="${VERSION#refs/tags/}"
-          if [[ ! "$VERSION" =~ ^v[A-Za-z0-9._+@-]+$ ]] || ! git check-ref-format "refs/tags/$VERSION"; then
-            echo "::error::Invalid release version"
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            VERSION="v0.0.0-rc0"
+            COMMIT="$GITHUB_SHA"
+          else
+            VERSION="${INPUT_VERSION:-$GITHUB_REF_NAME}"
+            if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+[A-Za-z0-9._+-]*$ ]] || ! git check-ref-format "refs/tags/$VERSION"; then
+              echo "::error::Invalid release version. Write it like v1.0.0 or v1.0.0-rc1, without refs/tags/."
+              exit 1
+            fi
+            COMMIT="$GITHUB_SHA"
+            TAGGED="$GITHUB_SHA"
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              # Release the tagged commit if the tag exists, else the selected branch.
+              # The last match is the commit, also for an annotated tag.
+              TAGGED="$(git ls-remote "$REPO_URL" "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | awk -v tag="refs/tags/$VERSION" '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')"
+              COMMIT="${TAGGED:-$GITHUB_SHA}"
+            fi
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-      
-      - name: Create Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ steps.get_version.outputs.version }}
-          PRERELEASE: ${{ contains(steps.get_version.outputs.version, 'rc') }}
-        run: gh release create "$VERSION" --draft --target "$GITHUB_SHA" --title "Release $VERSION" --notes-file RELEASE_NOTES.md --prerelease="$PRERELEASE"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          # Empty if the tag does not exist yet
+          echo "tagged=${TAGGED:-}" >> "$GITHUB_OUTPUT"
+          echo "Building $VERSION from $COMMIT"
 
   build-release:
     name: Build Release Binaries
-    needs: create-release
+    needs: prepare
     strategy:
       matrix:
         include:
@@ -68,14 +79,13 @@ jobs:
             archive: bitcoin-node-linux-x64.tar.gz
           
           # Linux ARM64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             binary: bitcoin-node
             archive: bitcoin-node-linux-arm64.tar.gz
-            use_cross: true
           
           # macOS x64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary: bitcoin-node
             archive: bitcoin-node-macos-x64.tar.gz
@@ -96,6 +106,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       
       - name: Install Rust
@@ -104,73 +115,128 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       
-      - name: Install cross
-        if: matrix.use_cross == true
-        run: cargo install cross
-      
       - name: Build release binary
-        run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
-        shell: bash
+        run: cargo build --release --locked --package bitcoin-node --target ${{ matrix.target }}
       
       - name: Strip binary (Unix)
         if: matrix.os != 'windows-latest'
-        run: |
-          strip target/${{ matrix.target }}/release/${{ matrix.binary }}
+        run: strip target/${{ matrix.target }}/release/${{ matrix.binary }}
       
       - name: Create archive (Unix)
         if: matrix.os != 'windows-latest'
-        run: |
-          cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.archive }} ${{ matrix.binary }}
-          cd -
-          echo "ARCHIVE=${{ matrix.archive }}" >> $GITHUB_ENV
+        run: tar czf ${{ matrix.archive }} -C target/${{ matrix.target }}/release ${{ matrix.binary }}
       
       - name: Create archive (Windows)
         if: matrix.os == 'windows-latest'
         shell: pwsh
-        run: |
-          Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.binary }} -DestinationPath ${{ matrix.archive }}
-          echo "ARCHIVE=${{ matrix.archive }}" >> $env:GITHUB_ENV
-      
-      - name: Generate SHA256 checksum
-        shell: bash
-        run: |
-          if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            certutil -hashfile ${{ matrix.archive }} SHA256 > ${{ matrix.archive }}.sha256
-          else
-            shasum -a 256 ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
-          fi
+        run: Compress-Archive -Path target/${{ matrix.target }}/release/${{ matrix.binary }} -DestinationPath ${{ matrix.archive }}
       
       - name: Upload build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
-          path: |
-            ${{ matrix.archive }}
-            ${{ matrix.archive }}.sha256
+          path: ${{ matrix.archive }}
           if-no-files-found: error
+
+  checksums:
+    name: Create Release Checksums
+    needs: build-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      
+      - name: Generate checksum files
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          for file in *.tar.gz *.zip; do
+            sha256sum -- "$file" > "$file.sha256"
+          done
+          sha256sum --check SHA256SUMS ./*.sha256
+          # One archive for each of the five targets
+          test "$(wc -l < SHA256SUMS)" -eq 5
+      
+      - name: Sign checksums with GPG
+        env:
+          GPG_PRIVATE_KEY: ${{ github.event_name != 'pull_request' && secrets.GPG_PRIVATE_KEY || '' }}
+        run: |
+          if [ -z "$GPG_PRIVATE_KEY" ]; then
+            echo "::notice::No GPG key is set, so the checksums are not signed"
+            exit 0
+          fi
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          gpg --batch --armor --detach-sign dist/SHA256SUMS
+      
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  create-release:
+    name: Create Draft Release
+    needs: [prepare, checksums]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          TAGGED: ${{ needs.prepare.outputs.tagged }}
+          PRERELEASE: ${{ contains(needs.prepare.outputs.version, 'rc') }}
+        shell: bash
+        run: |
+          TAGGED_NOW="$(git ls-remote "$REPO_URL" "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | awk -v tag="refs/tags/$VERSION" '$2 == tag || $2 == tag "^{}" { commit = $1 } END { print commit }')"
+          if [ "$TAGGED_NOW" != "$TAGGED" ]; then
+            echo "::error::The tag $VERSION was created, moved or deleted during the build"
+            exit 1
+          fi
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "::error::$VERSION already has a release or a draft. If it is an incomplete draft, delete it and run this again."
+            exit 1
+          fi
+          # If this fails halfway, it leaves an incomplete draft to delete by hand.
+          gh release create "$VERSION" dist/* --draft --target "$COMMIT" --title "Release $VERSION" --generate-notes --prerelease="$PRERELEASE"
+          echo "The draft is ready. When this whole run has passed, review it and publish it by hand."
 
   docker-release:
     name: Build and Push Docker Image
-    needs: create-release
+    # Push the image only once the draft release exists.
+    needs: [prepare, create-release]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (github.event_name == 'pull_request' || needs.create-release.result == 'success') }}
     runs-on: ubuntu-latest
+    env:
+      # Without Docker Hub credentials the image is built but not pushed.
+      PUSH: ${{ github.event_name != 'pull_request' && secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
-      
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       
       - name: Login to Docker Hub
+        if: env.PUSH == 'true'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
@@ -182,96 +248,32 @@ jobs:
         with:
           images: bitcoincore/rust-node
           tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.version }}
+            type=raw,value=sha-${{ needs.prepare.outputs.commit }}
+          labels: |
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.commit }}
       
       - name: Build and push Docker image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
+          # The Dockerfile builds an x86_64 binary.
+          platforms: linux/amd64
+          push: ${{ env.PUSH }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  create-checksums:
-    name: Create Release Checksums
-    needs: [create-release, build-release]
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      
-      - name: Download all artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-      
-      - name: Generate master checksum file
-        run: |
-          cd dist
-          sha256sum -- *.tar.gz *.zip > ../SHA256SUMS
-      
-      - name: Sign checksums with GPG
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-        run: |
-          echo "$GPG_PRIVATE_KEY" | gpg --import
-          gpg --armor --detach-sign SHA256SUMS
-        continue-on-error: true
-      
-      - name: Upload assets and checksums
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-        run: |
-          # On a retry, upload only what is missing. Never replace a published file.
-          # First clear the empty assets that a failed upload can leave behind.
-          gh release view "$VERSION" --json assets --jq '.assets[] | select(.state != "uploaded") | .apiUrl' > leftovers.txt
-          while read -r url; do gh api --method DELETE "$url"; done < leftovers.txt
-          gh release view "$VERSION" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' > published.txt
-          for file in dist/* SHA256SUMS; do
-            name="${file##*/}"
-            if grep -Fxq -- "$name" published.txt; then
-              gh release download "$VERSION" --pattern "$name" --dir published
-              cmp "$file" "published/$name"
-            else
-              gh release upload "$VERSION" "$file"
-            fi
-          done
-      
-      - name: Upload signature
-        if: hashFiles('SHA256SUMS.asc') != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-        run: |
-          if grep -Fxq SHA256SUMS.asc published.txt; then
-            gh release download "$VERSION" --pattern SHA256SUMS.asc --dir published
-            gpg --verify published/SHA256SUMS.asc SHA256SUMS
-          else
-            gh release upload "$VERSION" SHA256SUMS.asc
-          fi
 
   publish-crates:
     name: Publish to crates.io
-    needs: [create-release, build-release, create-checksums]
+    needs: [prepare, create-release]
     runs-on: ubuntu-latest
-    if: ${{ !contains(needs.create-release.outputs.version, 'rc') }}
+    if: ${{ !contains(needs.prepare.outputs.version, 'rc') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       
       - name: Install Rust
@@ -300,13 +302,3 @@ jobs:
           sleep 30
           cargo publish -p bitcoin-node --allow-dirty
         continue-on-error: true
-
-  finalize-release:
-    name: Finalize Release
-    needs: [create-release, build-release, docker-release, create-checksums]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Publish release
-        run: |
-          echo "All release artifacts have been uploaded."
-          echo "Please review and publish the release manually."

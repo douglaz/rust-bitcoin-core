@@ -8,7 +8,7 @@ WORKDIR /build
 COPY . .
 
 # Build static binary using Nix
-RUN nix develop -c cargo build --release --target x86_64-unknown-linux-musl
+RUN nix --extra-experimental-features 'nix-command flakes' develop -c cargo build --release --target x86_64-unknown-linux-musl
 
 # Stage 2: Runtime
 FROM scratch

@@ -390,7 +390,8 @@ impl PrometheusMetrics {
 
     /// Update system metrics
     pub fn update_system_metrics(&self) {
-        // Get process stats
+        // Get process stats (Linux only)
+        #[cfg(target_os = "linux")]
         if let Ok(me) = procfs::process::Process::myself() {
             if let Ok(stat) = me.stat() {
                 let cpu_time = (stat.utime + stat.stime) as f64 / procfs::ticks_per_second() as f64;
